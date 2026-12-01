@@ -8,14 +8,27 @@ import OSLog
 @_silgen_name("_AXUIElementGetWindow")
 private func _AXUIElementGetWindow(_ element: AXUIElement, _ windowID: UnsafeMutablePointer<CGWindowID>) -> AXError
 
+// Private SkyLight SPI (same calls yabai/Amethyst use): which Spaces a window is
+// on. Empty for a window that's been destroyed or ordered out (closed-but-kept).
+@_silgen_name("CGSMainConnectionID")
+private func CGSMainConnectionID() -> Int32
+@_silgen_name("CGSCopySpacesForWindows")
+private func CGSCopySpacesForWindows(_ cid: Int32, _ mask: Int32, _ windowIDs: CFArray) -> Unmanaged<CFArray>?
+
 final class WindowObserverService {
     static let shared = WindowObserverService()
     private var timer: Timer?
     // Per-app: the set of window IDs we last saw (not just a count). Tracking
     // IDENTITY is what makes respawn-aware quitting possible.
     private var seenWindowIDs: [pid_t: Set<CGWindowID>] = [:]
-    // Per-app: consecutive polls observed at ZERO windows. Used only for
-    // aggressive-quit apps (below) to quit an app sitting window-less even when
+    // Per-app: the window COUNT at the last poll. Needed to distinguish a genuine
+    // close→respawn (count does NOT rise) from opening a new TAB in an existing
+    // window (count stays equal or RISES while the window's CGWindowID churns).
+    // Without this, a tab-open looked identical to a respawn and false-quit the app.
+    private var seenWindowCount: [pid_t: Int] = [:]
+    // Per-app: consecutive polls observed at ZERO windows. Gates every quit (no
+    // app is quit on a single zero-window poll), and lets aggressive-quit apps
+    // (below) be quit while sitting window-less even when
     // Hypercharge never recorded a window for it first (e.g. a window that opened
     // + closed between polls, or a quit request that didn't take — the leftover
     // window-less Terminal case).
@@ -37,10 +50,10 @@ final class WindowObserverService {
         UserDefaults.standard.set(seed, forKey: "aggressiveQuitList")
         return seed
     }
-    /// Consecutive 0-window polls before an aggressive-quit app is terminated.
-    /// At 0.4s/poll, 3 ≈ 1.2s — long enough to not kill an app mid-launch or
-    /// between closing one window and opening the next.
-    private let aggressiveQuitGracePolls = 3
+    /// Consecutive 0-window polls before ANY app is terminated.
+    /// At 0.4s/poll, 3 ≈ 1.2s — long enough to not kill an app mid-launch, between
+    /// closing one window and opening the next, or on a one-poll AX blip.
+    private let zeroWindowGracePolls = 3
 
     private init() {
         DispatchQueue.main.async { [weak self] in
@@ -79,14 +92,16 @@ final class WindowObserverService {
             // private SPI can fail). SAFETY: if the app HAS windows by count but we
             // got ZERO ids (SPI unavailable), DO NOT treat it as "no windows" — that
             // would terminate an app the user is using. Fall back to count-only.
-            let windowCount = axWindows(for: app).count
-            let currentIDs = axWindowIDs(for: app)
-            let idsReliable = (currentIDs.count == windowCount) // every window yielded an id
+            // AX query failed → state unknown; skip this app this poll without
+            // touching its streak or history.
+            guard let windows = axWindows(for: app) else { continue }
+            let windowCount = windows.count
+            let currentIDs = axWindowIDs(for: windows, pid: pid)
 
             let isAggressive = aggressiveQuitList.contains(bundleId)
 
-            // Track the consecutive-zero-window streak (used only for aggressive
-            // apps). Reset it the moment any window exists.
+            // Track the consecutive-zero-window streak (the quit grace period).
+            // Reset it the moment any window exists.
             if windowCount == 0 {
                 zeroWindowPolls[pid, default: 0] += 1
             } else {
@@ -99,8 +114,9 @@ final class WindowObserverService {
                 // (the leftover window-less Terminal we never saw open a window).
                 if windowCount > 0 {
                     seenWindowIDs[pid] = currentIDs
-                } else if isAggressive && zeroWindowPolls[pid, default: 0] >= aggressiveQuitGracePolls {
-                    log.info("terminating \(app.localizedName ?? bundleId): aggressive-quit, window-less for \(self.aggressiveQuitGracePolls) polls (never saw a window)")
+                    seenWindowCount[pid] = windowCount
+                } else if isAggressive && zeroWindowPolls[pid, default: 0] >= zeroWindowGracePolls {
+                    log.notice("terminating \(app.localizedName ?? bundleId, privacy: .public): aggressive-quit, window-less for \(self.zeroWindowGracePolls) polls (never saw a window)")
                     zeroWindowPolls[pid] = 0
                     app.terminate()
                 }
@@ -108,45 +124,57 @@ final class WindowObserverService {
             }
 
             if windowCount == 0 {
-                // No windows at all → the classic "last window closed" case.
+                // No windows at all → the classic "last window closed" case. Keep
+                // prevIDs until the grace period passes so a one-poll blip can't quit.
+                guard zeroWindowPolls[pid, default: 0] >= zeroWindowGracePolls else { continue }
+                // AX only lists windows on the CURRENT Space. Entering a full-screen
+                // app (its own Space) or switching desktops makes every other app
+                // read 0 windows → mass false-quit. A genuinely closed window is
+                // destroyed in the window server; one on another Space still exists
+                // and is still assigned to a Space. So if any previously-seen window
+                // is still on a Space that isn't showing, it wasn't closed — keep prevIDs.
+                if !prevIDs.isEmpty && anyWindowOnAnotherSpace(prevIDs) { continue }
                 if !prevIDs.isEmpty {
-                    log.info("terminating \(app.localizedName ?? bundleId): had \(prevIDs.count) windows, now 0")
+                    log.notice("terminating \(app.localizedName ?? bundleId, privacy: .public): had \(prevIDs.count) windows, now 0 for \(self.zeroWindowGracePolls) polls")
                     seenWindowIDs[pid] = []
+                    seenWindowCount[pid] = 0
+                    zeroWindowPolls[pid] = 0
                     app.terminate()
-                } else if isAggressive && zeroWindowPolls[pid, default: 0] >= aggressiveQuitGracePolls {
+                } else if isAggressive {
                     // Aggressive app that reached 0 windows via a path we didn't arm
                     // on (prior terminate didn't take, etc.) — quit it after grace.
-                    log.info("terminating \(app.localizedName ?? bundleId): aggressive-quit, window-less for \(self.aggressiveQuitGracePolls) polls")
+                    log.notice("terminating \(app.localizedName ?? bundleId, privacy: .public): aggressive-quit, window-less for \(self.zeroWindowGracePolls) polls")
                     zeroWindowPolls[pid] = 0
                     app.terminate()
                 }
                 continue
             }
 
-            // RESPAWN-AWARE QUIT (the fix): if EVERY window we previously saw is
-            // now gone — yet the app still reports window(s) — those windows are
-            // brand-new RESPAWNS (e.g. Terminal auto-reopening a fresh `-zsh` the
-            // instant the user closed the real one). The user closed all the
-            // windows they had; a respawn shouldn't keep the app alive. So quit
-            // when the previously-seen set and the current set are DISJOINT.
-            // GATED on idsReliable + a non-empty prior id set so a failed SPI can
-            // NEVER cause a spurious terminate of an app that has real windows.
-            if idsReliable && !prevIDs.isEmpty && prevIDs.intersection(currentIDs).isEmpty {
-                log.info("terminating \(app.localizedName ?? bundleId): all \(prevIDs.count) prior windows closed; \(currentIDs.count) respawn(s) ignored")
-                seenWindowIDs[pid] = []
-                app.terminate()
-                continue
-            }
+            // NOTE — the old "respawn-aware DISJOINT quit" was REMOVED here.
+            // It quit an app when the previously-seen window-id set and the current
+            // set were DISJOINT, on the theory that all prior windows had closed and
+            // any current windows were respawns. But that heuristic could not tell a
+            // genuine close→respawn from the user simply OPENING A NEW TAB: a tab
+            // churns the host window's CGWindowID (our CG frame-match fallback then
+            // resolves a different number) while the window count stays the same and
+            // NO window actually closed. The result was that Cmd+T (new tab) quit the
+            // terminal — "Quit? All sessions will be terminated" — in Terminal AND
+            // Ghostty. Since IDs alone can't distinguish tab-churn from a real close,
+            // we now quit ONLY on a genuine zero-window observation (handled above)
+            // plus the aggressive-quit grace-poll path. Tradeoff: a terminal that
+            // INSTANTLY respawns a replacement window on close (never observed at 0
+            // windows between 0.4s polls) may not auto-quit — an acceptable loss vs.
+            // breaking Cmd+T in every terminal.
 
-            // Normal case: some prior windows survive, or the SPI was unreliable
-            // (degrade gracefully to count-based — never quit while windows exist).
-            // Track the current id set as the new truth.
+            // Normal case: windows exist; just record the current truth.
             seenWindowIDs[pid] = currentIDs
+            seenWindowCount[pid] = windowCount
         }
 
         // Clean up entries for apps no longer running.
         let runningPIDs = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier))
         seenWindowIDs = seenWindowIDs.filter { runningPIDs.contains($0.key) }
+        seenWindowCount = seenWindowCount.filter { runningPIDs.contains($0.key) }
         zeroWindowPolls = zeroWindowPolls.filter { runningPIDs.contains($0.key) }
     }
 
@@ -170,8 +198,7 @@ final class WindowObserverService {
     /// set — they're stable across polls, so a chrome id present in both the prior
     /// and current set would keep the prev∩current intersection non-empty and
     /// defeat respawn detection. A frame match only ever resolves a REAL window.
-    private func axWindowIDs(for app: NSRunningApplication) -> Set<CGWindowID> {
-        let windows = axWindows(for: app)
+    private func axWindowIDs(for windows: [AXUIElement], pid: pid_t) -> Set<CGWindowID> {
         guard !windows.isEmpty else { return [] }
 
         var ids = Set<CGWindowID>()
@@ -190,7 +217,7 @@ final class WindowObserverService {
 
         // Recover the unresolved windows' numbers by frame-matching against this
         // pid's CG windows. No AX/TCC needed for window numbers.
-        let cgWindows = cgWindows(forOwnerPID: app.processIdentifier)
+        let cgWindows = cgWindows(forOwnerPID: pid)
         for w in unresolved {
             guard let frame = axFrame(of: w),
                   let number = cgWindows.first(where: { framesMatch($0.bounds, frame) })?.number
@@ -233,6 +260,36 @@ final class WindowObserverService {
             else { return nil }
             return (number, bounds)
         }
+    }
+
+    /// Space ids currently visible on any display, or nil if the SPI is unavailable.
+    private func currentSpaceIDs() -> Set<Int>? {
+        typealias Fn = @convention(c) (Int32) -> Unmanaged<CFArray>?
+        guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY),
+              let sym = dlsym(h, "CGSCopyManagedDisplaySpaces"),
+              let displays = unsafeBitCast(sym, to: Fn.self)(CGSMainConnectionID())?
+                  .takeRetainedValue() as? [[String: Any]]
+        else { return nil }
+        let ids = displays.compactMap { ($0["Current Space"] as? [String: Any])?["id64"] as? Int }
+        return ids.isEmpty ? nil : Set(ids)
+    }
+
+    /// True if any of these window IDs lives on a Space that is NOT currently
+    /// showing (another desktop or a full-screen Space) — i.e. the window exists
+    /// but AX can't see it from here, so its app must not be quit.
+    ///
+    /// A window assigned only to a CURRENT Space that AX no longer lists is a
+    /// closed window the app kept for reuse (Calendar orders its window out
+    /// rather than destroying it; CGSCopySpacesForWindows still reports its
+    /// Space). Counting that as "still alive" stopped Calendar ever quitting.
+    private func anyWindowOnAnotherSpace(_ ids: Set<CGWindowID>) -> Bool {
+        let array = ids.map { NSNumber(value: $0) } as CFArray
+        // 0x7 = current | other | all Spaces.
+        guard let spaces = CGSCopySpacesForWindows(CGSMainConnectionID(), 0x7, array)?
+            .takeRetainedValue() as? [NSNumber], !spaces.isEmpty else { return false }
+        // SPI unavailable → stay conservative (assume the window lives elsewhere).
+        guard let current = currentSpaceIDs() else { return true }
+        return spaces.contains { !current.contains($0.intValue) }
     }
 
     /// Two frames are the same window if their origin and size agree within 1pt
